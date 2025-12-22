@@ -1,0 +1,606 @@
+import tkinter as tk
+from tkinter import ttk
+import threading
+import time
+from enum import Enum
+from collections import deque
+
+class ThreadState(Enum):
+    RUNNING = "Running"
+    READY = "Ready"
+    BLOCKED = "Blocked"
+    TERMINATED = "Terminated"
+
+class ThreadingModel(Enum):
+    MANY_TO_ONE = "Many-to-One"
+    ONE_TO_MANY = "One-to-Many"
+    MANY_TO_MANY = "Many-to-Many"
+
+class Thread:
+    def __init__(self, thread_id):
+        self.thread_id = thread_id
+        self.state = ThreadState.READY
+        self.blocked_by = None  # 'semaphore' or 'monitor'
+        self.cpu_time = 0
+        self.total_time = 0
+
+class Semaphore:
+    def __init__(self, initial_value=1):
+        self.value = initial_value
+        self.waiting_threads = []
+        self.lock = threading.Lock()
+
+class Monitor:
+    def __init__(self):
+        self.locked = False
+        self.owner = None
+        self.waiting_queue = []
+        self.lock_obj = threading.Lock()
+
+class ThreadingSimulator:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("Multithreading Simulator")
+        self.root.geometry("1400x900")
+
+        # Simulation state
+        self.running = False
+        self.threads = []
+        self.semaphore = Semaphore(initial_value=2)
+        self.monitor = Monitor()
+        self.threading_model = ThreadingModel.MANY_TO_MANY
+        self.scheduling_algorithm = "Round Robin"
+        self.quantum = 2  # Time quantum for Round Robin (seconds)
+        self.current_cpu_thread = None
+        self.ready_queue = deque()
+        self.sim_after_id = None  # store after callback id
+
+        # UI
+        self.setup_ui()
+        self.create_threads(5)  # default
+
+    # ---------- UI Setup ----------
+    def setup_ui(self):
+        control_frame = tk.Frame(self.root, bg="#f0f0f0", pady=10)
+        control_frame.pack(fill=tk.X)
+
+        self.start_stop_btn = tk.Button(control_frame, text="Start", command=self.toggle_simulation,
+                                       bg="#4CAF50", fg="white", font=("Arial", 12, "bold"),
+                                       width=10, height=2)
+        self.start_stop_btn.pack(side=tk.LEFT, padx=10)
+
+        model_label = tk.Label(control_frame, text="Threading Model:", font=("Arial", 10))
+        model_label.pack(side=tk.LEFT, padx=10)
+
+        self.model_var = tk.StringVar(value=ThreadingModel.MANY_TO_MANY.value)
+        model_combo = ttk.Combobox(control_frame, textvariable=self.model_var,
+                                   values=[m.value for m in ThreadingModel],
+                                   state="readonly", width=15)
+        model_combo.pack(side=tk.LEFT, padx=5)
+        model_combo.bind("<<ComboboxSelected>>", self.on_model_change)
+
+        sched_label = tk.Label(control_frame, text="Scheduling:", font=("Arial", 10))
+        sched_label.pack(side=tk.LEFT, padx=10)
+
+        self.sched_var = tk.StringVar(value="Round Robin")
+        sched_combo = ttk.Combobox(control_frame, textvariable=self.sched_var,
+                                   values=["Round Robin", "FCFS"],
+                                   state="readonly", width=12)
+        sched_combo.pack(side=tk.LEFT, padx=5)
+        sched_combo.bind("<<ComboboxSelected>>", self.on_scheduling_change)
+
+        thread_label = tk.Label(control_frame, text="Threads:", font=("Arial", 10))
+        thread_label.pack(side=tk.LEFT, padx=10)
+
+        self.thread_count_var = tk.StringVar(value="5")
+        thread_spin = tk.Spinbox(control_frame, from_=1, to=10, textvariable=self.thread_count_var,
+                                 width=5, command=self.on_thread_count_change)
+        thread_spin.pack(side=tk.LEFT, padx=5)
+
+        main_frame = tk.Frame(self.root)
+        main_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+
+        left_frame = tk.Frame(main_frame)
+        left_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=5)
+
+        self.setup_thread_pool_panel(left_frame)
+        self.setup_cpu_panel(left_frame)
+
+        right_frame = tk.Frame(main_frame)
+        right_frame.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True, padx=5)
+
+        self.setup_semaphore_panel(right_frame)
+        self.setup_monitor_panel(right_frame)
+
+    def setup_thread_pool_panel(self, parent):
+        panel = tk.LabelFrame(parent, text="Thread Pool", font=("Arial", 12, "bold"),
+                             bg="#e8f5e9", padx=10, pady=10)
+        panel.pack(fill=tk.BOTH, expand=True, pady=5)
+
+        self.thread_canvas = tk.Canvas(panel, bg="white", highlightthickness=1,
+                                      highlightbackground="#4CAF50")
+        self.thread_canvas.pack(fill=tk.BOTH, expand=True)
+
+        self.thread_boxes = {}
+        self.thread_labels = {}
+
+    def setup_cpu_panel(self, parent):
+        panel = tk.LabelFrame(parent, text="CPU Scheduling", font=("Arial", 12, "bold"),
+                             bg="#fff3e0", padx=10, pady=10)
+        panel.pack(fill=tk.BOTH, expand=True, pady=5)
+
+        cpu_frame = tk.Frame(panel, bg="#fff3e0")
+        cpu_frame.pack(fill=tk.X, pady=5)
+
+        self.cpu_display = tk.Label(cpu_frame, text="CPU: IDLE", font=("Arial", 14, "bold"),
+                                    bg="#ff9800", fg="white", width=20, height=2)
+        self.cpu_display.pack(pady=10)
+
+        queue_label = tk.Label(panel, text="Ready Queue:", font=("Arial", 10, "bold"))
+        queue_label.pack(anchor=tk.W, padx=5)
+
+        self.queue_canvas = tk.Canvas(panel, height=100, bg="white", highlightthickness=1,
+                                     highlightbackground="#ff9800")
+        self.queue_canvas.pack(fill=tk.X, padx=5, pady=5)
+
+        self.algorithm_label = tk.Label(panel, text="Algorithm: Round Robin (Quantum: 2s)",
+                                       font=("Arial", 9), bg="#fff3e0")
+        self.algorithm_label.pack(pady=5)
+
+    def setup_semaphore_panel(self, parent):
+        panel = tk.LabelFrame(parent, text="Semaphore", font=("Arial", 12, "bold"),
+                             bg="#e3f2fd", padx=10, pady=10)
+        panel.pack(fill=tk.BOTH, expand=True, pady=5)
+
+        value_frame = tk.Frame(panel, bg="#e3f2fd")
+        value_frame.pack(pady=10)
+
+        tk.Label(value_frame, text="Semaphore Value:", font=("Arial", 11, "bold")).pack()
+        self.semaphore_value_label = tk.Label(value_frame, text=str(self.semaphore.value),
+                                              font=("Arial", 24, "bold"),
+                                              bg="#2196F3", fg="white", width=5, height=2)
+        self.semaphore_value_label.pack(pady=10)
+
+        btn_frame = tk.Frame(panel, bg="#e3f2fd")
+        btn_frame.pack(pady=10)
+
+        wait_btn = tk.Button(btn_frame, text="wait()", command=self.semaphore_wait,
+                             bg="#f44336", fg="white", font=("Arial", 11, "bold"),
+                             width=12, height=2)
+        wait_btn.pack(side=tk.LEFT, padx=5)
+
+        signal_btn = tk.Button(btn_frame, text="signal()", command=self.semaphore_signal,
+                               bg="#4CAF50", fg="white", font=("Arial", 11, "bold"),
+                               width=12, height=2)
+        signal_btn.pack(side=tk.LEFT, padx=5)
+
+        blocked_frame = tk.Frame(panel, bg="#e3f2fd")
+        blocked_frame.pack(fill=tk.BOTH, expand=True, pady=10)
+
+        tk.Label(blocked_frame, text="Blocked Threads:", font=("Arial", 10, "bold")).pack(anchor=tk.W)
+        self.blocked_listbox = tk.Listbox(blocked_frame, height=6, font=("Arial", 9))
+        self.blocked_listbox.pack(fill=tk.BOTH, expand=True, pady=5)
+
+    def setup_monitor_panel(self, parent):
+        panel = tk.LabelFrame(parent, text="Monitor", font=("Arial", 12, "bold"),
+                             bg="#fce4ec", padx=10, pady=10)
+        panel.pack(fill=tk.BOTH, expand=True, pady=5)
+
+        lock_frame = tk.Frame(panel, bg="#fce4ec")
+        lock_frame.pack(pady=10)
+
+        self.lock_indicator = tk.Label(lock_frame, text="🔓 UNLOCKED", font=("Arial", 14, "bold"),
+                                       bg="#e91e63", fg="white", width=20, height=2)
+        self.lock_indicator.pack(pady=5)
+
+        inside_frame = tk.Frame(panel, bg="#fce4ec")
+        inside_frame.pack(pady=5)
+
+        tk.Label(inside_frame, text="Thread Inside:", font=("Arial", 10, "bold")).pack()
+        self.monitor_thread_label = tk.Label(inside_frame, text="None", font=("Arial", 12),
+                                             bg="white", width=15, height=1)
+        self.monitor_thread_label.pack(pady=5)
+
+        btn_frame = tk.Frame(panel, bg="#fce4ec")
+        btn_frame.pack(pady=10)
+
+        enter_btn = tk.Button(btn_frame, text="enter()", command=self.monitor_enter,
+                              bg="#9c27b0", fg="white", font=("Arial", 11, "bold"),
+                              width=12, height=2)
+        enter_btn.pack(side=tk.LEFT, padx=5)
+
+        exit_btn = tk.Button(btn_frame, text="exit()", command=self.monitor_exit,
+                             bg="#673ab7", fg="white", font=("Arial", 11, "bold"),
+                             width=12, height=2)
+        exit_btn.pack(side=tk.LEFT, padx=5)
+
+        wait_frame = tk.Frame(panel, bg="#fce4ec")
+        wait_frame.pack(fill=tk.BOTH, expand=True, pady=10)
+
+        tk.Label(wait_frame, text="Waiting Queue:", font=("Arial", 10, "bold")).pack(anchor=tk.W)
+        self.monitor_waiting_listbox = tk.Listbox(wait_frame, height=6, font=("Arial", 9))
+        self.monitor_waiting_listbox.pack(fill=tk.BOTH, expand=True, pady=5)
+
+    # ---------- Thread/Canvas Management ----------
+    def create_threads(self, count):
+        self.threads = [Thread(i+1) for i in range(count)]
+        self.draw_thread_pool()
+
+    def draw_thread_pool(self):
+        # guard against destroyed canvas
+        try:
+            self.thread_canvas.delete("all")
+        except tk.TclError:
+            return
+
+        self.thread_boxes.clear()
+        self.thread_labels.clear()
+
+        cols = 3
+        box_width = 120
+        box_height = 80
+        spacing = 20
+        start_x = 20
+        start_y = 20
+
+        for i, thread in enumerate(self.threads):
+            col = i % cols
+            row = i // cols
+
+            x1 = start_x + col * (box_width + spacing)
+            y1 = start_y + row * (box_height + spacing)
+            x2 = x1 + box_width
+            y2 = y1 + box_height
+
+            color_map = {
+                ThreadState.RUNNING: "#4CAF50",
+                ThreadState.READY: "#FFC107",
+                ThreadState.BLOCKED: "#F44336",
+                ThreadState.TERMINATED: "#9E9E9E"
+            }
+            color = color_map.get(thread.state, "#9E9E9E")
+
+            box_id = self.thread_canvas.create_rectangle(x1, y1, x2, y2,
+                                                         fill=color, outline="#333", width=2)
+            self.thread_boxes[thread.thread_id] = box_id
+
+            label_id = self.thread_canvas.create_text((x1 + x2) / 2, y1 + 20,
+                                                      text=f"T{thread.thread_id}",
+                                                      font=("Arial", 12, "bold"))
+            self.thread_labels[thread.thread_id] = label_id
+
+            state_text = thread.state.value
+            if thread.blocked_by:
+                state_text += f"\n({thread.blocked_by})"
+            self.thread_canvas.create_text((x1 + x2) / 2, y1 + 50,
+                                           text=state_text,
+                                           font=("Arial", 9))
+
+        # update region
+        try:
+            self.thread_canvas.update_idletasks()
+            self.thread_canvas.config(scrollregion=self.thread_canvas.bbox("all"))
+        except tk.TclError:
+            pass
+
+    def update_cpu_display(self):
+        # guard against destroyed labels/canvases
+        if not self.root.winfo_exists():
+            return
+
+        if self.current_cpu_thread:
+            thread = next((t for t in self.threads if t.thread_id == self.current_cpu_thread), None)
+            if thread:
+                self.cpu_display.config(text=f"CPU: T{thread.thread_id}\nRunning")
+            else:
+                self.cpu_display.config(text="CPU: IDLE")
+        else:
+            self.cpu_display.config(text="CPU: IDLE")
+
+        # Draw ready queue
+        try:
+            self.queue_canvas.delete("all")
+        except tk.TclError:
+            return
+
+        x = 10
+        y = 50
+        for i, thread_id in enumerate(self.ready_queue):
+            if i >= 8:
+                self.queue_canvas.create_text(x, y, text="...", font=("Arial", 12))
+                break
+            self.queue_canvas.create_oval(x-15, y-15, x+15, y+15,
+                                         fill="#FFC107", outline="#333", width=2)
+            self.queue_canvas.create_text(x, y, text=f"T{thread_id}", font=("Arial", 9, "bold"))
+            x += 40
+
+    def update_semaphore_display(self):
+        # safe guard
+        try:
+            self.semaphore_value_label.config(text=str(self.semaphore.value))
+        except tk.TclError:
+            return
+
+        self.blocked_listbox.delete(0, tk.END)
+        for thread in self.threads:
+            if thread.state == ThreadState.BLOCKED and thread.blocked_by == "semaphore":
+                self.blocked_listbox.insert(tk.END, f"T{thread.thread_id}")
+
+    def update_monitor_display(self):
+        try:
+            if self.monitor.locked:
+                self.lock_indicator.config(text="🔒 LOCKED", bg="#4CAF50")
+            else:
+                self.lock_indicator.config(text="🔓 UNLOCKED", bg="#e91e63")
+        except tk.TclError:
+            return
+
+        if self.monitor.owner:
+            try:
+                self.monitor_thread_label.config(text=f"T{self.monitor.owner}")
+            except tk.TclError:
+                pass
+        else:
+            try:
+                self.monitor_thread_label.config(text="None")
+            except tk.TclError:
+                pass
+
+        self.monitor_waiting_listbox.delete(0, tk.END)
+        for thread_id in self.monitor.waiting_queue:
+            self.monitor_waiting_listbox.insert(tk.END, f"T{thread_id}")
+
+    # ---------- Synchronization controls ----------
+    def semaphore_wait(self):
+        if not self.running:
+            return
+
+        ready_thread = next((t for t in self.threads if t.state == ThreadState.READY), None)
+        if not ready_thread:
+            ready_thread = next((t for t in self.threads if t.state == ThreadState.RUNNING), None)
+
+        if ready_thread:
+            with self.semaphore.lock:
+                if self.semaphore.value > 0:
+                    self.semaphore.value -= 1
+                else:
+                    ready_thread.state = ThreadState.BLOCKED
+                    ready_thread.blocked_by = "semaphore"
+                    if ready_thread.thread_id not in self.semaphore.waiting_threads:
+                        self.semaphore.waiting_threads.append(ready_thread.thread_id)
+                    # safe removal
+                    try:
+                        if ready_thread.thread_id in self.ready_queue:
+                            self.ready_queue.remove(ready_thread.thread_id)
+                    except ValueError:
+                        pass
+                    if self.current_cpu_thread == ready_thread.thread_id:
+                        self.current_cpu_thread = None
+
+            self.update_semaphore_display()
+            self.draw_thread_pool()
+            self.update_cpu_display()
+
+    def semaphore_signal(self):
+        if not self.running:
+            return
+
+        with self.semaphore.lock:
+            if self.semaphore.waiting_threads:
+                thread_id = self.semaphore.waiting_threads.pop(0)
+                thread = next((t for t in self.threads if t.thread_id == thread_id), None)
+                if thread:
+                    thread.state = ThreadState.READY
+                    thread.blocked_by = None
+                    if thread.thread_id not in self.ready_queue:
+                        self.ready_queue.append(thread_id)
+            else:
+                self.semaphore.value += 1
+
+        self.update_semaphore_display()
+        self.draw_thread_pool()
+        self.update_cpu_display()
+
+    def monitor_enter(self):
+        if not self.running:
+            return
+
+        ready_thread = next((t for t in self.threads if t.state == ThreadState.READY), None)
+        if not ready_thread:
+            ready_thread = next((t for t in self.threads if t.state == ThreadState.RUNNING), None)
+
+        if ready_thread:
+            with self.monitor.lock_obj:
+                if not self.monitor.locked:
+                    self.monitor.locked = True
+                    self.monitor.owner = ready_thread.thread_id
+                    ready_thread.state = ThreadState.RUNNING
+                    try:
+                        if ready_thread.thread_id in self.ready_queue:
+                            self.ready_queue.remove(ready_thread.thread_id)
+                    except ValueError:
+                        pass
+                    self.current_cpu_thread = ready_thread.thread_id
+                else:
+                    ready_thread.state = ThreadState.BLOCKED
+                    ready_thread.blocked_by = "monitor"
+                    if ready_thread.thread_id not in self.monitor.waiting_queue:
+                        self.monitor.waiting_queue.append(ready_thread.thread_id)
+                    try:
+                        if ready_thread.thread_id in self.ready_queue:
+                            self.ready_queue.remove(ready_thread.thread_id)
+                    except ValueError:
+                        pass
+                    if self.current_cpu_thread == ready_thread.thread_id:
+                        self.current_cpu_thread = None
+
+            self.update_monitor_display()
+            self.draw_thread_pool()
+            self.update_cpu_display()
+
+    def monitor_exit(self):
+        if not self.running:
+            return
+
+        with self.monitor.lock_obj:
+            if self.monitor.locked and self.monitor.owner:
+                self.monitor.locked = False
+                owner_id = self.monitor.owner
+                self.monitor.owner = None
+
+                owner_thread = next((t for t in self.threads if t.thread_id == owner_id), None)
+                if owner_thread:
+                    owner_thread.state = ThreadState.READY
+                    if owner_id not in self.ready_queue:
+                        self.ready_queue.append(owner_id)
+
+                if self.current_cpu_thread == owner_id:
+                    self.current_cpu_thread = None
+
+                if self.monitor.waiting_queue:
+                    next_thread_id = self.monitor.waiting_queue.pop(0)
+                    next_thread = next((t for t in self.threads if t.thread_id == next_thread_id), None)
+                    if next_thread:
+                        next_thread.state = ThreadState.READY
+                        next_thread.blocked_by = None
+                        if next_thread_id not in self.ready_queue:
+                            self.ready_queue.append(next_thread_id)
+
+        self.update_monitor_display()
+        self.draw_thread_pool()
+        self.update_cpu_display()
+
+    # ---------- Handlers ----------
+    def on_model_change(self, event=None):
+        model_name = self.model_var.get()
+        for model in ThreadingModel:
+            if model.value == model_name:
+                self.threading_model = model
+                break
+
+    def on_scheduling_change(self, event=None):
+        self.scheduling_algorithm = self.sched_var.get()
+        if self.scheduling_algorithm == "Round Robin":
+            self.algorithm_label.config(text=f"Algorithm: Round Robin (Quantum: {self.quantum}s)")
+        else:
+            self.algorithm_label.config(text="Algorithm: First Come First Served (FCFS)")
+
+    def on_thread_count_change(self):
+        try:
+            count = int(self.thread_count_var.get())
+            if 1 <= count <= 10:
+                self.create_threads(count)
+                if self.running:
+                    # reset simulation safely
+                    self.running = False
+                    if self.sim_after_id:
+                        try:
+                            self.root.after_cancel(self.sim_after_id)
+                        except Exception:
+                            pass
+                    self.running = True
+                    self.sim_after_id = self.root.after(100, self.simulation_loop)
+        except ValueError:
+            pass
+
+    # ---------- Scheduler & Simulation (uses root.after) ----------
+    def cpu_scheduler(self):
+        if not self.running:
+            return
+
+        # Ensure ready threads are present
+        for thread in self.threads:
+            if thread.state == ThreadState.READY and thread.thread_id not in self.ready_queue:
+                self.ready_queue.append(thread.thread_id)
+
+        if self.scheduling_algorithm == "Round Robin":
+            if self.current_cpu_thread:
+                thread = next((t for t in self.threads if t.thread_id == self.current_cpu_thread), None)
+                if thread:
+                    thread.cpu_time += 0.1
+                    if thread.cpu_time >= self.quantum:
+                        thread.state = ThreadState.READY
+                        thread.cpu_time = 0
+                        if thread.thread_id not in self.ready_queue:
+                            self.ready_queue.append(thread.thread_id)
+                        self.current_cpu_thread = None
+
+            if not self.current_cpu_thread and self.ready_queue:
+                next_thread_id = self.ready_queue.popleft()
+                thread = next((t for t in self.threads if t.thread_id == next_thread_id), None)
+                if thread and thread.state != ThreadState.BLOCKED:
+                    thread.state = ThreadState.RUNNING
+                    self.current_cpu_thread = thread.thread_id
+
+        else:  # FCFS
+            if not self.current_cpu_thread and self.ready_queue:
+                next_thread_id = self.ready_queue.popleft()
+                thread = next((t for t in self.threads if t.thread_id == next_thread_id), None)
+                if thread and thread.state != ThreadState.BLOCKED:
+                    thread.state = ThreadState.RUNNING
+                    self.current_cpu_thread = thread.thread_id
+            elif self.current_cpu_thread:
+                thread = next((t for t in self.threads if t.thread_id == self.current_cpu_thread), None)
+                if thread and thread.state == ThreadState.BLOCKED:
+                    self.current_cpu_thread = None
+
+        self.update_cpu_display()
+        self.draw_thread_pool()
+
+    def simulation_loop(self):
+        if not self.running:
+            return
+        # run scheduler and reschedule using after (safe GUI updates)
+        try:
+            self.cpu_scheduler()
+        except Exception:
+            # avoid crashing if UI destroyed mid-update
+            pass
+        # schedule next tick
+        self.sim_after_id = self.root.after(100, self.simulation_loop)
+
+    def toggle_simulation(self):
+        if not self.running:
+            # Start simulation
+            self.running = True
+            self.start_stop_btn.config(text="Stop", bg="#f44336")
+            for thread in self.threads:
+                if thread.state != ThreadState.BLOCKED:
+                    thread.state = ThreadState.READY
+                    thread.cpu_time = 0
+                    if thread.thread_id not in self.ready_queue:
+                        self.ready_queue.append(thread.thread_id)
+            # start the after-based simulation loop
+            if self.sim_after_id:
+                try:
+                    self.root.after_cancel(self.sim_after_id)
+                except Exception:
+                    pass
+            self.sim_after_id = self.root.after(100, self.simulation_loop)
+        else:
+            # Stop simulation
+            self.running = False
+            self.start_stop_btn.config(text="Start", bg="#4CAF50")
+            if self.sim_after_id:
+                try:
+                    self.root.after_cancel(self.sim_after_id)
+                except Exception:
+                    pass
+                self.sim_after_id = None
+            self.current_cpu_thread = None
+            self.ready_queue.clear()
+            for thread in self.threads:
+                if thread.state == ThreadState.RUNNING:
+                    thread.state = ThreadState.READY
+                thread.cpu_time = 0
+            self.update_cpu_display()
+            self.draw_thread_pool()
+
+def main():
+    root = tk.Tk()
+    app = ThreadingSimulator(root)
+    root.protocol("WM_DELETE_WINDOW", root.destroy)
+    root.mainloop()
+
+if __name__ == "__main__":
+    main()
